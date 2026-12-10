@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""nanokvm_cli: drive a Sipeed NanoKVM without a browser (screenshot, keyboard, mouse).
+
+Written against the newer NanoKVM firmware lineage (image v1.x / application 0.2.x) whose web UI
+streams H.264 over a WebSocket and sends input as "InputRouter" frames. On that firmware the
+MJPEG endpoint and /hid/paste used by older clients are not available.
+
+Configuration (environment variables):
+  NANOKVM_HOST          host or IP of the NanoKVM (required)
+  NANOKVM_USER          login name (default: admin)
+  NANOKVM_PASSWORD      password; or NANOKVM_PASSWORD_FILE; or you are prompted
+  NANOKVM_FINGERPRINT   SHA-256 fingerprint of the device's TLS certificate (hex, colons optional).
+                        Get it with `fingerprint` and compare it out of band before trusting it.
+
+Commands:
+  fingerprint                 print the device TLS certificate fingerprint (sends no credentials)
+  info                        device info
+  shot [OUT.jpg]              screenshot, scaled to 1920x1080
+  type "text"                 type US-layout ASCII via HID key events
+  key ctrl+alt+delete         one key combination
+  seq down*5 tab enter        several keys, each optionally repeated with *N
+  click X Y [right] [dbl]     click at pixel X,Y of the 1920x1080 screenshot frame
+  move X Y | scroll DY
+"""
+import asyncio
+import getpass
+import hashlib
+import os
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+W, H = 1920, 1080
+MODS = {"ctrl": 0x01, "shift": 0x02, "alt": 0x04, "win": 0x08, "meta": 0x08}
+NAMED = {"enter": 0x28, "esc": 0x29, "bksp": 0x2A, "tab": 0x2B, "space": 0x2C, "del": 0x4C,
+         "right": 0x4F, "left": 0x50, "down": 0x51, "up": 0x52, "home": 0x4A, "end": 0x4D,
+         "pgup": 0x4B, "pgdn": 0x4E}
+PLAIN_SYM = {"-": 0x2D, "=": 0x2E, "[": 0x2F, "]": 0x30, "\\": 0x31, ";": 0x33, "'": 0x34,
+             "`": 0x35, ",": 0x36, ".": 0x37, "/": 0x38}
+SHIFT_SYM = dict(zip('!@#$%^&*()_+{}|:"~<>?', "1234567890-=[]\\;'`,./"))
+
+
+def keycode(name):
+    n = name.lower()
+    if n in NAMED:
+        return NAMED[n]
+    if len(n) == 1 and n.isalpha():
+        return 0x04 + ord(n) - 97
+    if len(n) == 1 and n.isdigit():
+        return 0x27 if n == "0" else 0x1E + int(n) - 1
+    if n[0] == "f" and n[1:].isdigit() and 1 <= int(n[1:]) <= 12:
+        return 0x3A + int(n[1:]) - 1
+    raise SystemExit(f"unknown key: {name}")
+
+
+def parse_combo(combo):
+    parts = combo.split("+")
+    mod = 0
+    for p in parts[:-1]:
+        mod |= MODS[p.lower()]
+    last = parts[-1].lower()
+    if last in MODS:
+        return MODS[last] | mod, 0
+    return mod, keycode(last)
+
+
+def need(var):
+    value = os.environ.get(var)
+    if not value:
+        raise SystemExit(f"{var} is not set")
+    return value
+
+
+def get_password():
+    if os.environ.get("NANOKVM_PASSWORD"):
+        return os.environ["NANOKVM_PASSWORD"]
+    if os.environ.get("NANOKVM_PASSWORD_FILE"):
+        with open(os.environ["NANOKVM_PASSWORD_FILE"], encoding="utf-8") as f:
+            return f.read().rstrip("\r\n")
+    return getpass.getpass("NanoKVM password: ")
+
+
+def fetch_fingerprint(host, port=443):
+    """TLS handshake only; no credentials are sent. Returns the SHA-256 of the DER certificate."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    with socket.create_connection((host, port), timeout=10) as raw, ctx.wrap_socket(raw) as tls:
+        return hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest().upper()
+
+
+_seq = 0
+
+
+async def send_frame(client, source, kind, payload):
+    """InputRouter frame: [3, 1, source, kind, 0, seq u32 LE, ms u32 LE, payload]."""
+    global _seq
+    _seq += 1
+    frame = bytes([3, 1, source, kind, 0]) + struct.pack(
+        "<II", _seq, int(time.time() * 1000) & 0xFFFFFFFF) + payload
+    await client._session.send_ws(lambda ws: ws.send_bytes(frame))
+
+
+async def kbd(client, mod, keys):
+    await send_frame(client, 1, 1, bytes([mod, 0, *keys]).ljust(8, b"\0"))
+
+
+async def tap(client, key, mod=0, hold=0.03):
+    await kbd(client, mod, [key] if key else [])
+    await asyncio.sleep(hold)
+    await kbd(client, 0, [])
+    await asyncio.sleep(0.03)
+
+
+async def pointer(client, x, y, buttons=0, wheel=0):
+    clamp = lambda v: int(max(0.0, min(1.0, v)) * 65535)
+    await send_frame(client, 2, 3, struct.pack("<BHHh", buttons, clamp(x), clamp(y), wheel))
+
+
+async def type_text(client, text):
+    for ch in text:
+        mod = 0
+        if ch == "\n":
+            await tap(client, NAMED["enter"])
+            continue
+        if ch == " ":
+            await tap(client, NAMED["space"])
+            continue
+        if ch.isupper():
+            mod, ch = MODS["shift"], ch.lower()
+        elif ch in SHIFT_SYM:
+            mod, ch = MODS["shift"], SHIFT_SYM[ch]
+        key = PLAIN_SYM.get(ch) or (keycode(ch) if ch.isalnum() else None)
+        if key is None:
+            raise SystemExit(f"cannot type {ch!r} (US layout ASCII only)")
+        await tap(client, key, mod)
+
+
+async def screenshot(client, host, out):
+    import aiohttp  # installed with nanokvm
+    frames = bytearray()
+    count = 0
+    async with aiohttp.ClientSession(cookies={"nano-kvm-token": client.token}) as http:
+        async with http.ws_connect(f"wss://{host}/api/stream/h264/direct",
+                                   ssl=client._session._ssl_config) as ws:
+            deadline = time.time() + 8
+            while time.time() < deadline and count < 40:
+                msg = await asyncio.wait_for(ws.receive(), 4)
+                if msg.type == aiohttp.WSMsgType.BINARY:
+                    start = msg.data.find(b"\x00\x00\x00\x01")  # strip the per-message header
+                    if start >= 0:
+                        frames += msg.data[start:]
+                        count += 1
+    if not count:
+        raise SystemExit("no video frames (is the target powered on and its video connected?)")
+    with tempfile.NamedTemporaryFile(suffix=".h264", delete=False) as tmp:
+        tmp.write(frames)
+    try:
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "h264", "-i", tmp.name, "-vf",
+                        f"select=gte(n\\,{min(count - 1, 20)}),scale={W}:{H}",
+                        "-frames:v", "1", "-q:v", "4", out], check=True)
+    finally:
+        os.unlink(tmp.name)
+    print(out)
+
+
+async def run(argv):
+    cmd = argv[0] if argv else ""
+    host = need("NANOKVM_HOST")
+    if cmd == "fingerprint":
+        print(fetch_fingerprint(host))
+        return
+    if cmd not in {"info", "shot", "type", "key", "seq", "click", "move", "scroll"}:
+        print(__doc__)
+        return
+    fp = os.environ.get("NANOKVM_FINGERPRINT")
+    if not fp:
+        raise SystemExit("NANOKVM_FINGERPRINT is not set; run `fingerprint` and verify it first")
+    from nanokvm.client import NanoKVMClient
+    async with NanoKVMClient(f"https://{host}/api/", ssl_fingerprint=fp.replace(":", "")) as client:
+        await client.authenticate(os.environ.get("NANOKVM_USER", "admin"), get_password())
+        if cmd == "info":
+            print(await client.get_info())
+        elif cmd == "shot":
+            await screenshot(client, host, argv[1] if len(argv) > 1 else f"{int(time.time())}.jpg")
+        elif cmd == "type":
+            await type_text(client, argv[1])
+        elif cmd == "key":
+            mod, key = parse_combo(argv[1])
+            await tap(client, key, mod)
+        elif cmd == "seq":
+            for token in argv[1:]:
+                name, _, times = token.partition("*")
+                mod, key = parse_combo(name)
+                for _ in range(int(times or 1)):
+                    await tap(client, key, mod, hold=0.09)
+                    await asyncio.sleep(0.12)
+        elif cmd == "click":
+            x, y = float(argv[1]) / W, float(argv[2]) / H
+            button = 2 if "right" in argv[3:] else 1
+            await pointer(client, x, y, 0)
+            await asyncio.sleep(0.15)
+            for _ in range(2 if "dbl" in argv[3:] else 1):
+                await pointer(client, x, y, button)
+                await asyncio.sleep(0.07)
+                await pointer(client, x, y, 0)
+                await asyncio.sleep(0.1)
+        elif cmd == "move":
+            await pointer(client, float(argv[1]) / W, float(argv[2]) / H)
+        elif cmd == "scroll":
+            await pointer(client, 0.5, 0.5, 0, int(float(argv[1])))
+        await asyncio.sleep(0.3)  # let queued WebSocket frames flush
+
+
+if __name__ == "__main__":
+    asyncio.run(run(sys.argv[1:]))
