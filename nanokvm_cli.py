@@ -105,8 +105,22 @@ async def fetch_mcp_key(client, host, regenerate=False):
     {"code": 0, "data": {"mcpApiKey": ...}}. code -3 means the device wants a two-factor
     challenge first, which is not handled here. Regenerating invalidates the old key at once.
     """
-    path = "/ai/mcp/key/regenerate" if regenerate else "/ai/mcp/key"
     origin = f"https://{host}"
+    if regenerate:
+        # The regenerate answer carries only mcpApiKeyMasked; read the new key afterwards.
+        data = await ui_post(client, origin, "/ai/mcp/key/regenerate")
+        if "mcpApiKeyMasked" not in data and "mcpApiKey" not in data:
+            raise SystemExit(f"regenerate: unexpected answer, data fields {sorted(data)}")
+        print("issued a new MCP API key; the previous key no longer works")
+    data = await ui_post(client, origin, "/ai/mcp/key")
+    key = data.get("mcpApiKey")
+    if not isinstance(key, str) or not key:
+        raise SystemExit(f"POST /api/ai/mcp/key: data fields {sorted(data)}; no MCP API key")
+    return key
+
+
+async def ui_post(client, origin, path):
+    """POST like the web UI (cookie, same-origin Origin, no body); return the data dict."""
     async with client._session.request(
             "POST", path, headers={"Origin": origin, "Referer": origin + "/"}) as rsp:
         status = rsp.status
@@ -120,12 +134,9 @@ async def fetch_mcp_key(client, host, regenerate=False):
     if code == -3:
         raise SystemExit("the device wants a two-factor challenge; copy the key from "
                          "Settings > AI and store it with `security add-generic-password`")
-    key = data.get("mcpApiKey") if isinstance(data, dict) else None
-    if code != 0 or not isinstance(key, str) or not key:
-        fields = sorted(data) if isinstance(data, dict) else type(data).__name__
-        raise SystemExit(f"POST /api{path}: HTTP {status}, code {code}, msg {msg!r}, "
-                         f"data fields {fields}; no MCP API key")
-    return key
+    if code != 0 or not isinstance(data, dict):
+        raise SystemExit(f"POST /api{path}: HTTP {status}, code {code}, msg {msg!r}")
+    return data
 
 
 def store_mcp_key(host, key):
