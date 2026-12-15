@@ -159,7 +159,12 @@ async def iso(client, host, opts):
     files = (await ui_post(client, origin, "/storage/image", method="GET")).get("files") or []
     have = [f for f in files if f.rsplit("/", 1)[-1] == name]
     if not have:
-        await ui_post(client, origin, "/storage/download/image", {"file": url, "sha256": sha})
+        try:
+            await ui_post(client, origin, "/storage/download/image", {"file": url, "sha256": sha})
+        except SystemExit as e:  # a re-run joins the device's running download
+            if "download in progress" not in str(e):
+                raise
+            print("a download is already running on the device; waiting for it", flush=True)
         last = None
         while True:
             await asyncio.sleep(5)
