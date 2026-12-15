@@ -53,20 +53,46 @@ The key is read from a file (`NANOKVM_MCP_KEY_FILE`), a command (`NANOKVM_MCP_KE
 the macOS login Keychain; never from argv or the environment:
 
 ```sh
-python nanokvm_cli.py mcp-key        # logs in, reads the key, stores it in the Keychain (not printed)
-python nanokvm_cli.py mcp-key --regenerate   # issue a new key first; every old client stops working
+python nanokvm_cli.py mcp-key                 # log in, read the key, store it in the Keychain (not printed)
+python nanokvm_cli.py mcp-key --regenerate    # issue a new key, then read and store it
+python nanokvm_cli.py mcp-key --key-file ~/.config/nanokvm/$NANOKVM_HOST.mcp-key   # 0600 file instead
 # or by hand: security add-generic-password -a nanokvm -s nanokvm-mcp-$NANOKVM_HOST -w
-pip install aiohttp                                                          # comes with python-nanokvm
 claude mcp add nanokvm -s user -e NANOKVM_HOST=$NANOKVM_HOST -e NANOKVM_FINGERPRINT=$NANOKVM_FINGERPRINT \
     -- "$PWD/.venv/bin/python" "$PWD/nanokvm_mcp_bridge.py"
 ```
+
+The bridge needs only `aiohttp`, which comes with python-nanokvm. It reads the key each time it
+starts, so after a rotation restart or reconnect the MCP client.
+
+Notes on `mcp-key`:
+
+- It needs the device login (`NANOKVM_PASSWORD_FILE`, `NANOKVM_PASSWORD`, or the prompt); the bridge
+  itself only ever uses the MCP key.
+- `--regenerate` invalidates the previous key at once, so every client using it stops working until it
+  gets the new one. The regenerate answer carries only `mcpApiKeyMasked`, so the tool reads the new
+  key with a second request.
+- With two-factor login on, the device asks for a one-time challenge first (`code -3`); `mcp-key` stops
+  there. Copy the key from **Settings > AI** and store it by hand.
+- In a remote shell (SSH) the login Keychain is locked and `security` exits with status 36. Run
+  `security unlock-keychain` first, or use `--key-file` and point `NANOKVM_MCP_KEY_FILE` at that file.
 
 Errors (wrong key 401, service disabled 403, fingerprint mismatch) come back as JSON-RPC errors and on
 stderr. The MCP key authorises every enabled device tool: treat it like the login password.
 
 ## Firmware notes
 
-Tested against NanoKVM image v1.0.9 / application 0.2.2. On this firmware lineage:
+`nanokvm_cli.py` was tested against NanoKVM image v1.0.9 / application 0.2.2; the MCP bridge and
+`mcp-key` against NanoKVM-Go (MCP server `nanokvm-remote-control` v1.0.0).
+
+NanoKVM-Go specifics:
+
+- MCP key: `POST /api/ai/mcp/key` (and `/api/ai/mcp/key/regenerate`) with the session cookie and a
+  same-origin `Origin` header, no body; answer `{"code": 0, "data": {"mcpApiKey": ...}}`. A
+  cookie-authenticated POST without `Origin` is refused with 403 (CSRF check). python-nanokvm's
+  `get_mcp_config()` targets Sipeed's `/api/mcp/config` (404 here) and refuses these boards because
+  their hardware detects as "Unknown".
+
+On the image v1.0.9 / application 0.2.2 lineage:
 
 - Screenshots: `wss://HOST/api/stream/h264/direct` (cookie `nano-kvm-token`). Every binary message
   has a small header in front of an Annex-B H.264 NAL unit; cut each message at the first
