@@ -19,7 +19,8 @@ Commands:
                               store the device MCP API key in the macOS login Keychain (or a 0600 file);
                               --regenerate issues a new key first (the old one stops working)
                               (service nanokvm-mcp-HOST, read by nanokvm_mcp_bridge.py); not printed
-  iso URL SHA256 | iso eject   NanoKVM-Go: device downloads the ISO (checksum verified) and mounts it as CD
+  iso URL SHA256              NanoKVM-Go: device downloads the ISO (sha256 checked), mounts it as CD-ROM
+  iso /data/X.iso | list | status | eject
   shot [OUT.jpg]              screenshot, scaled to 1920x1080
   type "text"                 type US-layout ASCII via HID key events
   key ctrl+alt+delete         one key combination
@@ -145,15 +146,30 @@ async def iso(client, host, opts):
     """NanoKVM-Go virtual media: device downloads URL (sha256 checked by the device), mounts it as CD.
 
     iso URL SHA256    download (if not already on the device) and mount read-only as a CD-ROM
-    iso eject         unmount
+    iso /data/X.iso   mount an image already on the device
+    iso list | status | eject
     """
     origin = f"https://{host}"
+    if opts[:1] == ["list"]:
+        for f in (await ui_post(client, origin, "/storage/image", method="GET")).get("files") or []:
+            print(f)
+        return
+    if opts[:1] == ["status"]:
+        m = await ui_post(client, origin, "/storage/image/mounted", method="GET")
+        d = await ui_post(client, origin, "/storage/download/image/status", method="GET")
+        print(f"mounted: {m.get('file') or '-'} cdrom={m.get('cdrom')} readOnly={m.get('readOnly')}")
+        print(f"download: {d.get('status')} {d.get('file') or ''} {d.get('percentage') or ''}")
+        return
+    if len(opts) == 1 and opts[0].startswith("/data/"):  # mount an image already on the device
+        await ui_post(client, origin, "/storage/image/mount", {"file": opts[0], "cdrom": True, "readOnly": True})
+        print(f"mounted {opts[0]} as CD-ROM")
+        return
     if opts[:1] == ["eject"]:
         await ui_post(client, origin, "/storage/image/mount", {"file": ""})
         print("ejected")
         return
     if len(opts) != 2:
-        raise SystemExit("usage: iso URL SHA256 | iso eject")
+        raise SystemExit("usage: iso URL SHA256 | iso /data/X.iso | iso list|status|eject")
     url, sha = opts
     name = url.rsplit("/", 1)[-1]
     files = (await ui_post(client, origin, "/storage/image", method="GET")).get("files") or []

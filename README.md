@@ -42,6 +42,20 @@ python nanokvm_cli.py click 960 540          # pixels in the 1920x1080 screensho
 Passwords are never accepted as command-line arguments. Change the device's factory login before
 using this on a network you do not fully control.
 
+### Virtual media (NanoKVM-Go)
+
+```sh
+python nanokvm_cli.py iso https://.../image.iso <sha256>   # the device downloads it, checks the hash, mounts it as CD-ROM
+python nanokvm_cli.py iso status                           # mounted image and download progress
+python nanokvm_cli.py iso list                             # images stored on the device (/data)
+python nanokvm_cli.py iso /data/image.iso                  # mount one that is already there
+python nanokvm_cli.py iso eject
+```
+
+These need the device login; the MCP key does not open the storage API (`unauthorized`). Re-running
+`iso URL` while the device is still downloading waits for that download. Downloads went at about
+1 MB/s on a NanoKVM Go, so a 1 GB ISO takes ~15 minutes; run it with `nohup ... > log &`.
+
 ## MCP bridge (`nanokvm_mcp_bridge.py`)
 
 Newer NanoKVM-Go firmware has its own MCP service (Streamable HTTP at `https://HOST/api/mcp`,
