@@ -15,6 +15,8 @@ Configuration (environment variables):
 Commands:
   fingerprint                 print the device TLS certificate fingerprint (sends no credentials)
   info                        device info
+  mcp-key                     store the device MCP API key in the macOS login Keychain
+                              (service nanokvm-mcp-HOST, read by nanokvm_mcp_bridge.py); not printed
   shot [OUT.jpg]              screenshot, scaled to 1920x1080
   type "text"                 type US-layout ASCII via HID key events
   key ctrl+alt+delete         one key combination
@@ -91,6 +93,50 @@ def fetch_fingerprint(host, port=443):
     ctx.verify_mode = ssl.CERT_NONE
     with socket.create_connection((host, port), timeout=10) as raw, ctx.wrap_socket(raw) as tls:
         return hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest().upper()
+
+
+async def fetch_mcp_key(client):
+    """Read the device MCP API key.
+
+    NanoKVM-Go (Settings > AI): POST /api/ai/mcp/key -> data.mcpApiKey (Bearer session token). With two-factor login on,
+    the device asks for a one-time challenge first (code -3); that is not handled here.
+    Sipeed NanoKVM 2.5+: GET /api/mcp/config -> data.apiKey. python-nanokvm only offers the
+    latter, and gates it on detected hardware that NanoKVM-Go boards do not pass.
+    """
+    from nanokvm.exceptions import NanoKVMApiError
+    from pydantic import BaseModel
+
+    class KeyRsp(BaseModel):
+        mcpApiKey: str | None = None
+        apiKey: str | None = None
+
+    try:
+        data = await client._session.api_request_json("POST", "/ai/mcp/key", response_model=KeyRsp, json={},
+            # Cookie-authenticated POSTs need a same-origin Origin header (CSRF check);
+            # a Bearer session token skips that check and is what scripts should send.
+            headers={"Authorization": f"Bearer {client.token}"})
+    except NanoKVMApiError as e:
+        if e.code == -3:
+            raise SystemExit("the device wants a two-factor challenge; copy the key from "
+                             "Settings > AI and store it with `security add-generic-password`")
+        raise
+    except Exception as e:  # 404 etc.: not NanoKVM-Go, try the Sipeed route
+        if "404" not in str(e):
+            raise
+        data = await client._session.api_request_json("GET", "/mcp/config", response_model=KeyRsp)
+    key = data.mcpApiKey or data.apiKey
+    if not key:
+        raise SystemExit("the device returned no MCP API key; is MCP Service on (Settings > AI)?")
+    return key
+
+
+def store_mcp_key(host, key):
+    """Write the key to the Keychain through `security -i` on stdin, so it never appears in argv."""
+    if not key or any(c in key for c in '"\\\n'):
+        raise SystemExit("unexpected MCP API key format; not stored")
+    line = f'add-generic-password -U -a nanokvm -s nanokvm-mcp-{host} -w "{key}"\n'
+    subprocess.run(["security", "-i"], input=line, text=True, check=True, capture_output=True)
+    print(f"MCP API key stored in the login Keychain as nanokvm-mcp-{host}")
 
 
 _seq = 0
@@ -174,7 +220,7 @@ async def run(argv):
     if cmd == "fingerprint":
         print(fetch_fingerprint(host))
         return
-    if cmd not in {"info", "shot", "type", "key", "seq", "click", "move", "scroll"}:
+    if cmd not in {"info", "mcp-key", "shot", "type", "key", "seq", "click", "move", "scroll"}:
         print(__doc__)
         return
     fp = os.environ.get("NANOKVM_FINGERPRINT")
@@ -185,6 +231,8 @@ async def run(argv):
         await client.authenticate(os.environ.get("NANOKVM_USER", "admin"), get_password())
         if cmd == "info":
             print(await client.get_info())
+        elif cmd == "mcp-key":
+            store_mcp_key(host, await fetch_mcp_key(client))
         elif cmd == "shot":
             await screenshot(client, host, argv[1] if len(argv) > 1 else f"{int(time.time())}.jpg")
         elif cmd == "type":

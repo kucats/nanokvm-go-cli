@@ -42,6 +42,27 @@ python nanokvm_cli.py click 960 540          # pixels in the 1920x1080 screensho
 Passwords are never accepted as command-line arguments. Change the device's factory login before
 using this on a network you do not fully control.
 
+## MCP bridge (`nanokvm_mcp_bridge.py`)
+
+Newer NanoKVM-Go firmware has its own MCP service (Streamable HTTP at `https://HOST/api/mcp`,
+`Authorization: Bearer <key>`, enabled and keyed in **Settings > AI**). Its certificate is self-signed
+for `CN=localhost`, so MCP clients cannot verify it by name. The bridge is a stdio MCP server that
+relays every JSON-RPC message to the device over HTTPS with the certificate fingerprint pinned.
+
+The key is read from a file (`NANOKVM_MCP_KEY_FILE`), a command (`NANOKVM_MCP_KEY_CMD`), or by default
+the macOS login Keychain; never from argv or the environment:
+
+```sh
+python nanokvm_cli.py mcp-key        # logs in, reads the key, stores it in the Keychain (not printed)
+# or by hand: security add-generic-password -a nanokvm -s nanokvm-mcp-$NANOKVM_HOST -w
+pip install aiohttp                                                          # comes with python-nanokvm
+claude mcp add nanokvm -s user -e NANOKVM_HOST=$NANOKVM_HOST -e NANOKVM_FINGERPRINT=$NANOKVM_FINGERPRINT \
+    -- "$PWD/.venv/bin/python" "$PWD/nanokvm_mcp_bridge.py"
+```
+
+Errors (wrong key 401, service disabled 403, fingerprint mismatch) come back as JSON-RPC errors and on
+stderr. The MCP key authorises every enabled device tool: treat it like the login password.
+
 ## Firmware notes
 
 Tested against NanoKVM image v1.0.9 / application 0.2.2. On this firmware lineage:
