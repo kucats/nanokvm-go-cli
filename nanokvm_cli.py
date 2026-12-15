@@ -15,7 +15,8 @@ Configuration (environment variables):
 Commands:
   fingerprint                 print the device TLS certificate fingerprint (sends no credentials)
   info                        device info
-  mcp-key                     store the device MCP API key in the macOS login Keychain
+  mcp-key [--regenerate]      store the device MCP API key in the macOS login Keychain;
+                              --regenerate issues a new key first (the old one stops working)
                               (service nanokvm-mcp-HOST, read by nanokvm_mcp_bridge.py); not printed
   shot [OUT.jpg]              screenshot, scaled to 1920x1080
   type "text"                 type US-layout ASCII via HID key events
@@ -95,38 +96,34 @@ def fetch_fingerprint(host, port=443):
         return hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest().upper()
 
 
-async def fetch_mcp_key(client):
-    """Read the device MCP API key.
+async def fetch_mcp_key(client, host, regenerate=False):
+    """Read (or, with regenerate, issue a new) device MCP API key, the way the web UI does.
 
-    NanoKVM-Go (Settings > AI): POST /api/ai/mcp/key -> data.mcpApiKey (Bearer session token). With two-factor login on,
-    the device asks for a one-time challenge first (code -3); that is not handled here.
-    Sipeed NanoKVM 2.5+: GET /api/mcp/config -> data.apiKey. python-nanokvm only offers the
-    latter, and gates it on detected hardware that NanoKVM-Go boards do not pass.
+    NanoKVM-Go (Settings > AI): POST /api/ai/mcp/key, or /api/ai/mcp/key/regenerate, with the
+    session cookie, a same-origin Origin header (CSRF check) and no body; the answer is
+    {"code": 0, "data": {"mcpApiKey": ...}}. code -3 means the device wants a two-factor
+    challenge first, which is not handled here. Regenerating invalidates the old key at once.
     """
-    from nanokvm.exceptions import NanoKVMApiError
-    from pydantic import BaseModel
-
-    class KeyRsp(BaseModel):
-        mcpApiKey: str | None = None
-        apiKey: str | None = None
-
-    try:
-        data = await client._session.api_request_json("POST", "/ai/mcp/key", response_model=KeyRsp, json={},
-            # Cookie-authenticated POSTs need a same-origin Origin header (CSRF check);
-            # a Bearer session token skips that check and is what scripts should send.
-            headers={"Authorization": f"Bearer {client.token}"})
-    except NanoKVMApiError as e:
-        if e.code == -3:
-            raise SystemExit("the device wants a two-factor challenge; copy the key from "
-                             "Settings > AI and store it with `security add-generic-password`")
-        raise
-    except Exception as e:  # 404 etc.: not NanoKVM-Go, try the Sipeed route
-        if "404" not in str(e):
-            raise
-        data = await client._session.api_request_json("GET", "/mcp/config", response_model=KeyRsp)
-    key = data.mcpApiKey or data.apiKey
-    if not key:
-        raise SystemExit("the device returned no MCP API key; is MCP Service on (Settings > AI)?")
+    path = "/ai/mcp/key/regenerate" if regenerate else "/ai/mcp/key"
+    origin = f"https://{host}"
+    async with client._session.request(
+            "POST", path, headers={"Origin": origin, "Referer": origin + "/"}) as rsp:
+        status = rsp.status
+        try:
+            body = await rsp.json(content_type=None)
+        except Exception:
+            body = None
+    if not isinstance(body, dict):
+        raise SystemExit(f"POST /api{path}: HTTP {status}, not a JSON envelope")
+    code, msg, data = body.get("code"), body.get("msg"), body.get("data")
+    if code == -3:
+        raise SystemExit("the device wants a two-factor challenge; copy the key from "
+                         "Settings > AI and store it with `security add-generic-password`")
+    key = data.get("mcpApiKey") if isinstance(data, dict) else None
+    if code != 0 or not isinstance(key, str) or not key:
+        fields = sorted(data) if isinstance(data, dict) else type(data).__name__
+        raise SystemExit(f"POST /api{path}: HTTP {status}, code {code}, msg {msg!r}, "
+                         f"data fields {fields}; no MCP API key")
     return key
 
 
@@ -232,7 +229,7 @@ async def run(argv):
         if cmd == "info":
             print(await client.get_info())
         elif cmd == "mcp-key":
-            store_mcp_key(host, await fetch_mcp_key(client))
+            store_mcp_key(host, await fetch_mcp_key(client, host, "--regenerate" in argv[1:]))
         elif cmd == "shot":
             await screenshot(client, host, argv[1] if len(argv) > 1 else f"{int(time.time())}.jpg")
         elif cmd == "type":
