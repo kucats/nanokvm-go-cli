@@ -98,7 +98,7 @@ def fetch_fingerprint(host, port=443):
 async def fetch_mcp_key(client):
     """Read the device MCP API key.
 
-    NanoKVM-Go (Settings > AI): POST /api/ai/mcp/key -> data.mcpApiKey. With two-factor login on,
+    NanoKVM-Go (Settings > AI): POST /api/ai/mcp/key -> data.mcpApiKey (Bearer session token). With two-factor login on,
     the device asks for a one-time challenge first (code -3); that is not handled here.
     Sipeed NanoKVM 2.5+: GET /api/mcp/config -> data.apiKey. python-nanokvm only offers the
     latter, and gates it on detected hardware that NanoKVM-Go boards do not pass.
@@ -111,7 +111,10 @@ async def fetch_mcp_key(client):
         apiKey: str | None = None
 
     try:
-        data = await client._session.api_request_json("POST", "/ai/mcp/key", response_model=KeyRsp, json={})
+        data = await client._session.api_request_json("POST", "/ai/mcp/key", response_model=KeyRsp, json={},
+            # Cookie-authenticated POSTs need a same-origin Origin header (CSRF check);
+            # a Bearer session token skips that check and is what scripts should send.
+            headers={"Authorization": f"Bearer {client.token}"})
     except NanoKVMApiError as e:
         if e.code == -3:
             raise SystemExit("the device wants a two-factor challenge; copy the key from "
