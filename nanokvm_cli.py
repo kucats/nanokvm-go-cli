@@ -144,6 +144,18 @@ async def ui_post(client, origin, path, body=None, method="POST"):
     return data if isinstance(data, dict) else {}
 
 
+def iso_name(url):
+    """File name of a download URL without its query: signed links (Red Hat CDN ?_auth_=...) carry one."""
+    from urllib.parse import unquote, urlsplit
+    return unquote(urlsplit(url).path.rsplit("/", 1)[-1])
+
+
+def iso_matches(path, name):
+    """True if a file on the device is that download, whether or not the device kept the query."""
+    base = path.rsplit("/", 1)[-1]
+    return base == name or base.startswith(name + "?")
+
+
 async def iso(client, host, opts):
     """NanoKVM-Go virtual media: device downloads URL (sha256 checked by the device), mounts it as CD.
 
@@ -188,9 +200,9 @@ async def iso(client, host, opts):
     if len(opts) != 2:
         raise SystemExit("usage: iso URL SHA256 | iso /data/X.iso | iso ensure /data/X.iso | iso list|status|eject")
     url, sha = opts
-    name = url.rsplit("/", 1)[-1]
+    name = iso_name(url)
     files = (await ui_post(client, origin, "/storage/image", method="GET")).get("files") or []
-    have = [f for f in files if f.rsplit("/", 1)[-1] == name]
+    have = [f for f in files if iso_matches(f, name)]
     if not have:
         try:
             await ui_post(client, origin, "/storage/download/image", {"file": url, "sha256": sha})
@@ -220,7 +232,7 @@ async def iso(client, host, opts):
                 print(line, flush=True)
                 last = line
         files = (await ui_post(client, origin, "/storage/image", method="GET")).get("files") or []
-        have = [f for f in files if f.rsplit("/", 1)[-1] == name]
+        have = [f for f in files if iso_matches(f, name)]
         if not have:
             raise SystemExit("download ended but the image is not on the device (checksum or space?)")
     await ui_post(client, origin, "/storage/image/mount", {"file": have[0], "cdrom": True, "readOnly": True})
