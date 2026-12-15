@@ -21,7 +21,8 @@ Commands:
                               (service nanokvm-mcp-HOST, read by nanokvm_mcp_bridge.py); not printed
   iso URL SHA256              NanoKVM-Go: device downloads the ISO (sha256 checked), mounts it as CD-ROM
   iso /data/X.iso | list | status | eject
-  mcp tools | mcp TOOL [JSON] [OUT]   call a device MCP tool via the bridge (MCP key only, no login)
+  iso ensure /data/X.iso      mount it only if it is not mounted (the device can drop the CD on its own)
+  mcp tools [--full] | mcp TOOL [JSON] [OUT]   call a device MCP tool via the bridge (MCP key only, no login)
   shot [OUT.jpg]              screenshot, scaled to 1920x1080
   type "text"                 type US-layout ASCII via HID key events
   key ctrl+alt+delete         one key combination
@@ -148,6 +149,7 @@ async def iso(client, host, opts):
 
     iso URL SHA256    download (if not already on the device) and mount read-only as a CD-ROM
     iso /data/X.iso   mount an image already on the device
+    iso ensure /data/X.iso   same, but only if it is not mounted already; exits 3 after a remount
     iso list | status | eject
     """
     origin = f"https://{host}"
@@ -160,7 +162,21 @@ async def iso(client, host, opts):
         d = await ui_post(client, origin, "/storage/download/image/status", method="GET")
         print(f"mounted: {m.get('file') or '-'} cdrom={m.get('cdrom')} readOnly={m.get('readOnly')}")
         print(f"download: {d.get('status')} {d.get('file') or ''} {d.get('percentage') or ''}")
+        if not m.get("file"):
+            print("nothing mounted: the target sees no virtual CD (it may have been dropped)", file=sys.stderr)
         return
+    if opts[:1] == ["ensure"]:
+        if len(opts) != 2 or not opts[1].startswith("/data/"):
+            raise SystemExit("usage: iso ensure /data/X.iso")
+        m = await ui_post(client, origin, "/storage/image/mounted", method="GET")
+        if m.get("file") == opts[1] and m.get("cdrom"):
+            print(f"{opts[1]} is mounted as CD-ROM")
+            return
+        was = m.get("file") or "nothing"
+        await ui_post(client, origin, "/storage/image/mount", {"file": opts[1], "cdrom": True, "readOnly": True})
+        print(f"{was} was mounted; mounted {opts[1]} as CD-ROM. A running target lost the old drive: "
+              "reboot it (or reattach) before reading the CD again", file=sys.stderr)
+        raise SystemExit(3)
     if len(opts) == 1 and opts[0].startswith("/data/"):  # mount an image already on the device
         await ui_post(client, origin, "/storage/image/mount", {"file": opts[0], "cdrom": True, "readOnly": True})
         print(f"mounted {opts[0]} as CD-ROM")
@@ -170,7 +186,7 @@ async def iso(client, host, opts):
         print("ejected")
         return
     if len(opts) != 2:
-        raise SystemExit("usage: iso URL SHA256 | iso /data/X.iso | iso list|status|eject")
+        raise SystemExit("usage: iso URL SHA256 | iso /data/X.iso | iso ensure /data/X.iso | iso list|status|eject")
     url, sha = opts
     name = url.rsplit("/", 1)[-1]
     files = (await ui_post(client, origin, "/storage/image", method="GET")).get("files") or []
@@ -311,11 +327,25 @@ async def screenshot(client, host, out):
     print(out)
 
 
+def type_chunks(text, size=None):
+    """Split text for type_text: at most size characters, preferring to end a piece after a space."""
+    size = size or int(os.environ.get("NANOKVM_TYPE_CHUNK", "32"))
+    pieces = []
+    while len(text) > size:
+        cut = text.rfind(" ", 0, size) + 1 or size
+        pieces.append(text[:cut])
+        text = text[cut:]
+    return pieces + [text] if text or not pieces else pieces
+
+
 def mcp_call(argv):
     """mcp TOOL [JSON_ARGS] [OUT]: one call of a device MCP tool through nanokvm_mcp_bridge.
 
     Uses only the MCP key (no device login). Images are written to OUT (default TOOL-<time>.jpg);
     text is printed. Times out after NANOKVM_MCP_TIMEOUT (default 60 s) instead of hanging.
+
+    type_text is sent in pieces of NANOKVM_TYPE_CHUNK characters (default 32), one call each, so a
+    long command never runs into the timeout half typed; a failure says how much was typed.
     """
     import base64
     import json
@@ -357,15 +387,34 @@ def mcp_call(argv):
         if argv[0] == "tools":
             send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
             for t in recv(2).get("result", {}).get("tools", []):
-                print(f"{t['name']:22} {json.dumps(t.get('inputSchema', {}).get('properties', {}))[:160]}")
+                schema = t.get("inputSchema", {})
+                shown = json.dumps(schema) if "--full" in argv else json.dumps(schema.get("properties", {}))[:160]
+                print(f"{t['name']:22} {shown}")
             return
         args = json.loads(argv[1]) if len(argv) > 1 else {}
-        send({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-              "params": {"name": argv[0], "arguments": args}})
-        r = recv(2)
+        calls = [args]
+        if argv[0] == "type_text" and isinstance(args.get("text"), str):
+            calls = [dict(args, text=piece) for piece in type_chunks(args["text"])]
+        typed = 0
+        for rid, call in enumerate(calls, 2):
+            send({"jsonrpc": "2.0", "id": rid, "method": "tools/call",
+                  "params": {"name": argv[0], "arguments": call}})
+            try:
+                r = recv(rid)
+            except SystemExit as e:
+                if typed:
+                    raise SystemExit(f"{e} after {typed} of {len(args['text'])} characters were typed")
+                raise
+            result = r.get("result", {})
+            if "error" in r or result.get("isError"):
+                break
+            typed += len(call.get("text", "")) if len(calls) > 1 else 0
         if "error" in r:
-            raise SystemExit(f"{argv[0]}: {r['error'].get('message')}")
-        result = r.get("result", {})
+            where = f" after {typed} of {len(args['text'])} characters were typed" if typed else ""
+            raise SystemExit(f"{argv[0]}: {r['error'].get('message')}{where}")
+        if len(calls) > 1 and not result.get("isError"):
+            print(json.dumps({"typed": typed, "calls": len(calls)}))
+            return
         for c in result.get("content", []):
             if c.get("type") == "image":
                 out = argv[2] if len(argv) > 2 else f"{argv[0]}-{int(time.time())}.jpg"

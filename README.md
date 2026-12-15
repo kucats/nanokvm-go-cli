@@ -49,6 +49,7 @@ python nanokvm_cli.py iso https://.../image.iso <sha256>   # the device download
 python nanokvm_cli.py iso status                           # mounted image and download progress
 python nanokvm_cli.py iso list                             # images stored on the device (/data)
 python nanokvm_cli.py iso /data/image.iso                  # mount one that is already there
+python nanokvm_cli.py iso ensure /data/image.iso           # mount it only if it is not mounted; exit 3 after a remount
 python nanokvm_cli.py iso eject
 ```
 
@@ -56,6 +57,11 @@ These need the device login; the MCP key does not open the storage API (`unautho
 `iso URL` while the device is still downloading waits for that download; it stops on a failed download
 or after `NANOKVM_STALL_SECONDS` (default 300) without progress. Downloads went at about
 1 MB/s on a NanoKVM Go, so a 1 GB ISO takes ~15 minutes; run it with `nohup ... > log &`.
+
+The device can drop the virtual CD on its own during a long session: `iso status` then shows nothing
+mounted and a live system booted from the CD starts failing with SquashFS I/O errors. `iso ensure`
+puts it back, but a running target has lost the old drive, so reboot it. Booting a Fedora/RHEL live or
+rescue image with `rd.live.ram=1` copies the image into RAM first and makes the drop harmless.
 
 ## MCP bridge (`nanokvm_mcp_bridge.py`)
 
@@ -94,7 +100,7 @@ Notes on `mcp-key`:
 One-shot tool calls from a shell, with the MCP key only (no device login):
 
 ```sh
-python nanokvm_cli.py mcp tools                                   # list the device tools
+python nanokvm_cli.py mcp tools [--full]                          # list the device tools (--full: whole schemas)
 python nanokvm_cli.py mcp screenshot '{"quality":60}' screen.jpg
 python nanokvm_cli.py mcp press_keys '{"keys":["ShiftLeft","F10"]}'
 python nanokvm_cli.py mcp type_text '{"text":"ip -4 -br a\n"}'
@@ -105,6 +111,12 @@ Every device answer is bounded by `NANOKVM_MCP_TIMEOUT` (default 60 s). A screen
 target switches video mode (POST to boot loader to kernel) can otherwise wait for good; pass
 `"timeoutMs"` to `screenshot` as well. `type_text` goes to whatever has focus: in Windows setup a
 `Shift+F10` prompt opens behind the setup window until it is clicked.
+
+The device answers `type_text` only after it has typed everything, and a long command could run into
+the timeout half typed. The CLI therefore sends `type_text` in pieces of `NANOKVM_TYPE_CHUNK`
+characters (default 32, split after a space where possible), one call each, and prints
+`{"typed": N, "calls": K}`; if a piece fails it says how many characters were already typed. A
+130-character line took about 11 s in 5 calls.
 
 Errors (wrong key 401, service disabled 403, fingerprint mismatch, timeout) come back as JSON-RPC
 errors and on stderr. The MCP key authorises every enabled device tool: treat it like the login password.
