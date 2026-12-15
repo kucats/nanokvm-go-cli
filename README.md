@@ -53,7 +53,8 @@ The key is read from a file (`NANOKVM_MCP_KEY_FILE`), a command (`NANOKVM_MCP_KE
 the macOS login Keychain; never from argv or the environment:
 
 ```sh
-security add-generic-password -a nanokvm -s nanokvm-mcp-$NANOKVM_HOST -w   # paste the key at the prompt
+python nanokvm_cli.py mcp-key        # logs in, reads the key, stores it in the Keychain (not printed)
+# or by hand: security add-generic-password -a nanokvm -s nanokvm-mcp-$NANOKVM_HOST -w
 pip install aiohttp                                                          # comes with python-nanokvm
 claude mcp add nanokvm -s user -e NANOKVM_HOST=$NANOKVM_HOST -e NANOKVM_FINGERPRINT=$NANOKVM_FINGERPRINT \
     -- "$PWD/.venv/bin/python" "$PWD/nanokvm_mcp_bridge.py"
