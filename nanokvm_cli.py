@@ -19,6 +19,9 @@ Commands:
                               store the device MCP API key in the macOS login Keychain (or a 0600 file);
                               --regenerate issues a new key first (the old one stops working)
                               (service nanokvm-mcp-HOST, read by nanokvm_mcp_bridge.py); not printed
+  iso URL SHA256              NanoKVM-Go: device downloads the ISO (sha256 checked), mounts it as CD-ROM
+  iso /data/X.iso | list | status | eject
+  mcp tools | mcp TOOL [JSON] [OUT]   call a device MCP tool via the bridge (MCP key only, no login)
   shot [OUT.jpg]              screenshot, scaled to 1920x1080
   type "text"                 type US-layout ASCII via HID key events
   key ctrl+alt+delete         one key combination
@@ -119,10 +122,11 @@ async def fetch_mcp_key(client, host, regenerate=False):
     return key
 
 
-async def ui_post(client, origin, path):
-    """POST like the web UI (cookie, same-origin Origin, no body); return the data dict."""
+async def ui_post(client, origin, path, body=None, method="POST"):
+    """Call the API like the web UI (cookie, same-origin Origin); return the data dict."""
+    kwargs = {"json": body} if body is not None else {}
     async with client._session.request(
-            "POST", path, headers={"Origin": origin, "Referer": origin + "/"}) as rsp:
+            method, path, headers={"Origin": origin, "Referer": origin + "/"}, **kwargs) as rsp:
         status = rsp.status
         try:
             body = await rsp.json(content_type=None)
@@ -134,9 +138,77 @@ async def ui_post(client, origin, path):
     if code == -3:
         raise SystemExit("the device wants a two-factor challenge; copy the key from "
                          "Settings > AI and store it with `security add-generic-password`")
-    if code != 0 or not isinstance(data, dict):
-        raise SystemExit(f"POST /api{path}: HTTP {status}, code {code}, msg {msg!r}")
-    return data
+    if code != 0:
+        raise SystemExit(f"{method} /api{path}: HTTP {status}, code {code}, msg {msg!r}")
+    return data if isinstance(data, dict) else {}
+
+
+async def iso(client, host, opts):
+    """NanoKVM-Go virtual media: device downloads URL (sha256 checked by the device), mounts it as CD.
+
+    iso URL SHA256    download (if not already on the device) and mount read-only as a CD-ROM
+    iso /data/X.iso   mount an image already on the device
+    iso list | status | eject
+    """
+    origin = f"https://{host}"
+    if opts[:1] == ["list"]:
+        for f in (await ui_post(client, origin, "/storage/image", method="GET")).get("files") or []:
+            print(f)
+        return
+    if opts[:1] == ["status"]:
+        m = await ui_post(client, origin, "/storage/image/mounted", method="GET")
+        d = await ui_post(client, origin, "/storage/download/image/status", method="GET")
+        print(f"mounted: {m.get('file') or '-'} cdrom={m.get('cdrom')} readOnly={m.get('readOnly')}")
+        print(f"download: {d.get('status')} {d.get('file') or ''} {d.get('percentage') or ''}")
+        return
+    if len(opts) == 1 and opts[0].startswith("/data/"):  # mount an image already on the device
+        await ui_post(client, origin, "/storage/image/mount", {"file": opts[0], "cdrom": True, "readOnly": True})
+        print(f"mounted {opts[0]} as CD-ROM")
+        return
+    if opts[:1] == ["eject"]:
+        await ui_post(client, origin, "/storage/image/mount", {"file": ""})
+        print("ejected")
+        return
+    if len(opts) != 2:
+        raise SystemExit("usage: iso URL SHA256 | iso /data/X.iso | iso list|status|eject")
+    url, sha = opts
+    name = url.rsplit("/", 1)[-1]
+    files = (await ui_post(client, origin, "/storage/image", method="GET")).get("files") or []
+    have = [f for f in files if f.rsplit("/", 1)[-1] == name]
+    if not have:
+        try:
+            await ui_post(client, origin, "/storage/download/image", {"file": url, "sha256": sha})
+        except SystemExit as e:  # a re-run joins the device's running download
+            if "download in progress" not in str(e):
+                raise
+            print("a download is already running on the device; waiting for it", flush=True)
+        last = None
+        progress = [0, time.time()]
+        stall = float(os.environ.get("NANOKVM_STALL_SECONDS", "300"))
+        while True:
+            await asyncio.sleep(5)
+            st = await ui_post(client, origin, "/storage/download/image/status", method="GET")
+            state = st.get("status")
+            if state == "idle":
+                break
+            if state not in ("in_progress", "paused"):
+                raise SystemExit(f"device download ended with status {state!r}")
+            got = st.get("downloadedBytes") or 0
+            if got != progress[0]:
+                progress[:] = [got, time.time()]
+            elif time.time() - progress[1] > stall:
+                raise SystemExit(f"no download progress for {stall:.0f}s; the device keeps trying "
+                                 "on its own: re-run `iso URL SHA256` later to wait for it")
+            line = f"{st.get('status')} {st.get('percentage') or ''} {st.get('bytesPerSecond', 0) // 1_000_000} MB/s"
+            if line != last:
+                print(line, flush=True)
+                last = line
+        files = (await ui_post(client, origin, "/storage/image", method="GET")).get("files") or []
+        have = [f for f in files if f.rsplit("/", 1)[-1] == name]
+        if not have:
+            raise SystemExit("download ended but the image is not on the device (checksum or space?)")
+    await ui_post(client, origin, "/storage/image/mount", {"file": have[0], "cdrom": True, "readOnly": True})
+    print(f"mounted {have[0]} as CD-ROM")
 
 
 def store_mcp_key(host, key):
@@ -239,13 +311,90 @@ async def screenshot(client, host, out):
     print(out)
 
 
+def mcp_call(argv):
+    """mcp TOOL [JSON_ARGS] [OUT]: one call of a device MCP tool through nanokvm_mcp_bridge.
+
+    Uses only the MCP key (no device login). Images are written to OUT (default TOOL-<time>.jpg);
+    text is printed. Times out after NANOKVM_MCP_TIMEOUT (default 60 s) instead of hanging.
+    """
+    import base64
+    import json
+    if not argv:
+        raise SystemExit("usage: mcp TOOL [JSON_ARGS] [OUT]   (mcp tools  lists them)")
+    timeout = float(os.environ.get("NANOKVM_MCP_TIMEOUT", "60"))
+    bridge = os.path.join(os.path.dirname(os.path.abspath(__file__)), "nanokvm_mcp_bridge.py")
+    proc = subprocess.Popen([sys.executable, bridge], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            text=True)
+    import selectors
+    sel = selectors.DefaultSelector()
+    sel.register(proc.stdout, selectors.EVENT_READ)
+
+    def send(m):
+        proc.stdin.write(json.dumps(m) + "\n")
+        proc.stdin.flush()
+
+    def recv(rid):
+        deadline = time.time() + timeout + 5
+        while True:
+            if not sel.select(max(0.0, deadline - time.time())):
+                proc.kill()
+                raise SystemExit(f"no answer within {timeout:.0f}s")
+            line = proc.stdout.readline()
+            if not line:
+                raise SystemExit("bridge exited (see its message above)")
+            m = json.loads(line)
+            if m.get("id") == rid:
+                return m
+
+    try:
+        send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "nanokvm_cli", "version": "1"}}})
+        init = recv(1)
+        if "error" in init:
+            raise SystemExit(f"initialize: {init['error'].get('message')}")
+        send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        if argv[0] == "tools":
+            send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+            for t in recv(2).get("result", {}).get("tools", []):
+                print(f"{t['name']:22} {json.dumps(t.get('inputSchema', {}).get('properties', {}))[:160]}")
+            return
+        args = json.loads(argv[1]) if len(argv) > 1 else {}
+        send({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+              "params": {"name": argv[0], "arguments": args}})
+        r = recv(2)
+        if "error" in r:
+            raise SystemExit(f"{argv[0]}: {r['error'].get('message')}")
+        result = r.get("result", {})
+        for c in result.get("content", []):
+            if c.get("type") == "image":
+                out = argv[2] if len(argv) > 2 else f"{argv[0]}-{int(time.time())}.jpg"
+                with open(out, "wb") as f:
+                    f.write(base64.b64decode(c["data"]))
+                print(out)
+            elif c.get("type") == "text":
+                print(c.get("text"))
+        if result.get("isError"):
+            raise SystemExit(1)
+    finally:
+        if proc.poll() is None:
+            proc.stdin.close()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
 async def run(argv):
     cmd = argv[0] if argv else ""
     host = need("NANOKVM_HOST")
+    if cmd == "mcp":
+        mcp_call(argv[1:])
+        return
     if cmd == "fingerprint":
         print(fetch_fingerprint(host))
         return
-    if cmd not in {"info", "mcp-key", "shot", "type", "key", "seq", "click", "move", "scroll"}:
+    if cmd not in {"info", "mcp-key", "iso", "shot", "type", "key", "seq", "click", "move", "scroll"}:
         print(__doc__)
         return
     fp = os.environ.get("NANOKVM_FINGERPRINT")
@@ -256,6 +405,8 @@ async def run(argv):
         await client.authenticate(os.environ.get("NANOKVM_USER", "admin"), get_password())
         if cmd == "info":
             print(await client.get_info())
+        elif cmd == "iso":
+            await iso(client, host, argv[1:])
         elif cmd == "mcp-key":
             opts = argv[1:]
             key_file = opts[opts.index("--key-file") + 1] if "--key-file" in opts else None
