@@ -53,7 +53,8 @@ python nanokvm_cli.py iso eject
 ```
 
 These need the device login; the MCP key does not open the storage API (`unauthorized`). Re-running
-`iso URL` while the device is still downloading waits for that download. Downloads went at about
+`iso URL` while the device is still downloading waits for that download; it stops on a failed download
+or after `NANOKVM_STALL_SECONDS` (default 300) without progress. Downloads went at about
 1 MB/s on a NanoKVM Go, so a 1 GB ISO takes ~15 minutes; run it with `nohup ... > log &`.
 
 ## MCP bridge (`nanokvm_mcp_bridge.py`)
@@ -90,8 +91,23 @@ Notes on `mcp-key`:
 - In a remote shell (SSH) the login Keychain is locked and `security` exits with status 36. Run
   `security unlock-keychain` first, or use `--key-file` and point `NANOKVM_MCP_KEY_FILE` at that file.
 
-Errors (wrong key 401, service disabled 403, fingerprint mismatch) come back as JSON-RPC errors and on
-stderr. The MCP key authorises every enabled device tool: treat it like the login password.
+One-shot tool calls from a shell, with the MCP key only (no device login):
+
+```sh
+python nanokvm_cli.py mcp tools                                   # list the device tools
+python nanokvm_cli.py mcp screenshot '{"quality":60}' screen.jpg
+python nanokvm_cli.py mcp press_keys '{"keys":["ShiftLeft","F10"]}'
+python nanokvm_cli.py mcp type_text '{"text":"ip -4 -br a\n"}'
+python nanokvm_cli.py mcp click_mouse '{"button":"left","mode":"absolute","x":0.5,"y":0.5}'
+```
+
+Every device answer is bounded by `NANOKVM_MCP_TIMEOUT` (default 60 s). A screenshot taken while the
+target switches video mode (POST to boot loader to kernel) can otherwise wait for good; pass
+`"timeoutMs"` to `screenshot` as well. `type_text` goes to whatever has focus: in Windows setup a
+`Shift+F10` prompt opens behind the setup window until it is clicked.
+
+Errors (wrong key 401, service disabled 403, fingerprint mismatch, timeout) come back as JSON-RPC
+errors and on stderr. The MCP key authorises every enabled device tool: treat it like the login password.
 
 ## Firmware notes
 

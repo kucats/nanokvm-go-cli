@@ -11,6 +11,8 @@ Configuration (environment variables):
   NANOKVM_FINGERPRINT   SHA-256 of the device certificate (hex, colons optional); get it with
                         `nanokvm_cli.py fingerprint` and compare it out of band
   NANOKVM_MCP_KEY_FILE  file holding the MCP API key, or
+  NANOKVM_MCP_TIMEOUT   seconds to wait for one device answer (default 60); a tool call that hangs
+                        (e.g. a screenshot while the target switches video mode) returns an error
   NANOKVM_MCP_KEY_CMD   command printing it; default on macOS reads the login Keychain item
                         service "nanokvm-mcp-<HOST>" (add it with
                         `security add-generic-password -a nanokvm -s nanokvm-mcp-<HOST> -w`)
@@ -73,6 +75,7 @@ class Bridge:
         self.out_lock = asyncio.Lock()
         self.http = None
         self.pending = set()
+        self.timeout = float(os.environ.get("NANOKVM_MCP_TIMEOUT", "60"))
 
     def headers(self, extra=None):
         h = {"Authorization": self.auth, "Accept": "application/json, text/event-stream"}
@@ -104,7 +107,7 @@ class Bridge:
         try:
             async with self.http.post(self.url, json=message, ssl=self.ssl,
                                       headers=self.headers({"Content-Type": "application/json"}),
-                                      timeout=aiohttp.ClientTimeout(total=None, sock_read=300)) as rsp:
+                                      timeout=aiohttp.ClientTimeout(total=self.timeout, sock_connect=10)) as rsp:
                 sid = rsp.headers.get(SESSION_HEADER)
                 if sid:
                     self.session_id = sid
@@ -130,7 +133,12 @@ class Bridge:
         except aiohttp.ServerFingerprintMismatch:
             log("certificate fingerprint mismatch; refusing to talk to this device")
             await self.emit_error(message, -32000, "NanoKVM certificate fingerprint mismatch")
-        except (aiohttp.ClientError, asyncio.TimeoutError, json.JSONDecodeError) as e:
+        except asyncio.TimeoutError:
+            what = message.get("method") if isinstance(message, dict) else "request"
+            log(f"{what}: no answer within {self.timeout:g}s")
+            await self.emit_error(message, -32001, f"NanoKVM did not answer {what} within "
+                                  f"{self.timeout:.0f}s (target switching video mode or asleep?)")
+        except (aiohttp.ClientError, json.JSONDecodeError) as e:
             log(f"relay failed: {type(e).__name__}: {e}")
             await self.emit_error(message, -32000, f"NanoKVM unreachable: {type(e).__name__}")
 
