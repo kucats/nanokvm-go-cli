@@ -19,6 +19,7 @@ Commands:
                               store the device MCP API key in the macOS login Keychain (or a 0600 file);
                               --regenerate issues a new key first (the old one stops working)
                               (service nanokvm-mcp-HOST, read by nanokvm_mcp_bridge.py); not printed
+  iso URL SHA256 | iso eject   NanoKVM-Go: device downloads the ISO (checksum verified) and mounts it as CD
   shot [OUT.jpg]              screenshot, scaled to 1920x1080
   type "text"                 type US-layout ASCII via HID key events
   key ctrl+alt+delete         one key combination
@@ -119,10 +120,11 @@ async def fetch_mcp_key(client, host, regenerate=False):
     return key
 
 
-async def ui_post(client, origin, path):
-    """POST like the web UI (cookie, same-origin Origin, no body); return the data dict."""
+async def ui_post(client, origin, path, body=None, method="POST"):
+    """Call the API like the web UI (cookie, same-origin Origin); return the data dict."""
+    kwargs = {"json": body} if body is not None else {}
     async with client._session.request(
-            "POST", path, headers={"Origin": origin, "Referer": origin + "/"}) as rsp:
+            method, path, headers={"Origin": origin, "Referer": origin + "/"}, **kwargs) as rsp:
         status = rsp.status
         try:
             body = await rsp.json(content_type=None)
@@ -134,9 +136,46 @@ async def ui_post(client, origin, path):
     if code == -3:
         raise SystemExit("the device wants a two-factor challenge; copy the key from "
                          "Settings > AI and store it with `security add-generic-password`")
-    if code != 0 or not isinstance(data, dict):
-        raise SystemExit(f"POST /api{path}: HTTP {status}, code {code}, msg {msg!r}")
-    return data
+    if code != 0:
+        raise SystemExit(f"{method} /api{path}: HTTP {status}, code {code}, msg {msg!r}")
+    return data if isinstance(data, dict) else {}
+
+
+async def iso(client, host, opts):
+    """NanoKVM-Go virtual media: device downloads URL (sha256 checked by the device), mounts it as CD.
+
+    iso URL SHA256    download (if not already on the device) and mount read-only as a CD-ROM
+    iso eject         unmount
+    """
+    origin = f"https://{host}"
+    if opts[:1] == ["eject"]:
+        await ui_post(client, origin, "/storage/image/mount", {"file": ""})
+        print("ejected")
+        return
+    if len(opts) != 2:
+        raise SystemExit("usage: iso URL SHA256 | iso eject")
+    url, sha = opts
+    name = url.rsplit("/", 1)[-1]
+    files = (await ui_post(client, origin, "/storage/image", method="GET")).get("files") or []
+    have = [f for f in files if f.rsplit("/", 1)[-1] == name]
+    if not have:
+        await ui_post(client, origin, "/storage/download/image", {"file": url, "sha256": sha})
+        last = None
+        while True:
+            await asyncio.sleep(5)
+            st = await ui_post(client, origin, "/storage/download/image/status", method="GET")
+            if st.get("status") == "idle":
+                break
+            line = f"{st.get('status')} {st.get('percentage') or ''} {st.get('bytesPerSecond', 0) // 1_000_000} MB/s"
+            if line != last:
+                print(line, flush=True)
+                last = line
+        files = (await ui_post(client, origin, "/storage/image", method="GET")).get("files") or []
+        have = [f for f in files if f.rsplit("/", 1)[-1] == name]
+        if not have:
+            raise SystemExit("download ended but the image is not on the device (checksum or space?)")
+    await ui_post(client, origin, "/storage/image/mount", {"file": have[0], "cdrom": True, "readOnly": True})
+    print(f"mounted {have[0]} as CD-ROM")
 
 
 def store_mcp_key(host, key):
@@ -245,7 +284,7 @@ async def run(argv):
     if cmd == "fingerprint":
         print(fetch_fingerprint(host))
         return
-    if cmd not in {"info", "mcp-key", "shot", "type", "key", "seq", "click", "move", "scroll"}:
+    if cmd not in {"info", "mcp-key", "iso", "shot", "type", "key", "seq", "click", "move", "scroll"}:
         print(__doc__)
         return
     fp = os.environ.get("NANOKVM_FINGERPRINT")
@@ -256,6 +295,8 @@ async def run(argv):
         await client.authenticate(os.environ.get("NANOKVM_USER", "admin"), get_password())
         if cmd == "info":
             print(await client.get_info())
+        elif cmd == "iso":
+            await iso(client, host, argv[1:])
         elif cmd == "mcp-key":
             opts = argv[1:]
             key_file = opts[opts.index("--key-file") + 1] if "--key-file" in opts else None
