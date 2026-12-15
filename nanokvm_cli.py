@@ -15,7 +15,8 @@ Configuration (environment variables):
 Commands:
   fingerprint                 print the device TLS certificate fingerprint (sends no credentials)
   info                        device info
-  mcp-key [--regenerate]      store the device MCP API key in the macOS login Keychain;
+  mcp-key [--regenerate] [--key-file PATH]
+                              store the device MCP API key in the macOS login Keychain (or a 0600 file);
                               --regenerate issues a new key first (the old one stops working)
                               (service nanokvm-mcp-HOST, read by nanokvm_mcp_bridge.py); not printed
   shot [OUT.jpg]              screenshot, scaled to 1920x1080
@@ -132,8 +133,24 @@ def store_mcp_key(host, key):
     if not key or any(c in key for c in '"\\\n'):
         raise SystemExit("unexpected MCP API key format; not stored")
     line = f'add-generic-password -U -a nanokvm -s nanokvm-mcp-{host} -w "{key}"\n'
-    subprocess.run(["security", "-i"], input=line, text=True, check=True, capture_output=True)
+    r = subprocess.run(["security", "-i"], input=line, text=True, capture_output=True)
+    if r.returncode != 0:
+        err = (r.stderr or r.stdout).strip().replace(key, "<key>")
+        raise SystemExit(f"Keychain write failed (security exit {r.returncode}: {err}).\n"
+                         "Over SSH the login Keychain is locked: run `security unlock-keychain` "
+                         "and retry, or use `mcp-key --key-file PATH`.")
     print(f"MCP API key stored in the login Keychain as nanokvm-mcp-{host}")
+
+
+def store_mcp_key_file(path, key):
+    """Write the key to a new 0600 file (for sessions without an unlocked Keychain)."""
+    path = os.path.expanduser(path)
+    os.makedirs(os.path.dirname(path) or ".", mode=0o700, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(key + "\n")
+    os.chmod(path, 0o600)
+    print(f"MCP API key written to {path} (mode 0600); point NANOKVM_MCP_KEY_FILE at it")
 
 
 _seq = 0
@@ -229,7 +246,13 @@ async def run(argv):
         if cmd == "info":
             print(await client.get_info())
         elif cmd == "mcp-key":
-            store_mcp_key(host, await fetch_mcp_key(client, host, "--regenerate" in argv[1:]))
+            opts = argv[1:]
+            key_file = opts[opts.index("--key-file") + 1] if "--key-file" in opts else None
+            key = await fetch_mcp_key(client, host, "--regenerate" in opts)
+            if key_file:
+                store_mcp_key_file(key_file, key)
+            else:
+                store_mcp_key(host, key)
         elif cmd == "shot":
             await screenshot(client, host, argv[1] if len(argv) > 1 else f"{int(time.time())}.jpg")
         elif cmd == "type":
