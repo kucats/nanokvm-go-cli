@@ -46,6 +46,7 @@ using this on a network you do not fully control.
 
 ```sh
 python nanokvm_cli.py iso https://.../image.iso <sha256>   # the device downloads it, checks the hash, mounts it as CD-ROM
+python nanokvm_cli.py iso upload FILE|URL <sha256>         # push it from here (or relay a LAN URL) in 8 MiB chunks, then mount
 python nanokvm_cli.py iso status                           # mounted image and download progress
 python nanokvm_cli.py iso list                             # images stored on the device (/data)
 python nanokvm_cli.py iso /data/image.iso                  # mount one that is already there
@@ -57,6 +58,12 @@ These need the device login; the MCP key does not open the storage API (`unautho
 `iso URL` while the device is still downloading waits for that download; it stops on a failed download
 or after `NANOKVM_STALL_SECONDS` (default 300) without progress. Downloads went at about
 1 MB/s on a NanoKVM Go, so a 1 GB ISO takes ~15 minutes; run it with `nohup ... > log &`.
+
+The device refuses to download from private (LAN) addresses (`invalid url`) unless
+`security.download.allowedCIDRs`/`allowedHosts` in `/etc/kvm/server.yaml` allow them, and it verifies
+TLS certificates. `iso upload` avoids both: it reads a local file or any http(s) URL on this machine and
+sends it through the web UI's chunked upload endpoint (exactly 8 MiB per chunk, one at a time; a busy
+chunk is retried). An 11.7 GB RHEL DVD relayed from a LAN server took about 25 minutes.
 
 The device can drop the virtual CD on its own during a long session: `iso status` then shows nothing
 mounted and a live system booted from the CD starts failing with SquashFS I/O errors. `iso ensure`

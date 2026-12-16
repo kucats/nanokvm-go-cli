@@ -21,6 +21,8 @@ Commands:
                               (service nanokvm-mcp-HOST, read by nanokvm_mcp_bridge.py); not printed
   iso URL SHA256              NanoKVM-Go: device downloads the ISO (sha256 checked), mounts it as CD-ROM
   iso /data/X.iso | list | status | eject
+  iso upload SRC SHA256       push a local file or http(s) URL to the device in 8 MiB chunks, then mount it;
+                              needs no SSH and no download allowlist (LAN sources the device refuses)
   iso ensure /data/X.iso      mount it only if it is not mounted (the device can drop the CD on its own)
   mcp tools [--full] | mcp TOOL [JSON] [OUT]   call a device MCP tool via the bridge (MCP key only, no login)
   shot [OUT.jpg]              screenshot, scaled to 1920x1080
@@ -156,6 +158,79 @@ def iso_matches(path, name):
     return base == name or base.startswith(name + "?")
 
 
+UPLOAD_CHUNK = 8 << 20  # NanoKVM-Go accepts exactly this chunkSize
+
+
+async def upload_chunks(src):
+    """Yield (total_size, chunk) from a local path or an http(s) URL, 8 MiB at a time."""
+    if src.startswith(("http://", "https://")):
+        import aiohttp
+        timeout = aiohttp.ClientTimeout(total=None, sock_read=120)
+        async with aiohttp.ClientSession(timeout=timeout) as s, s.get(src) as r:
+            r.raise_for_status()
+            total = r.content_length
+            if not total:
+                raise SystemExit(f"{src}: the server sent no Content-Length")
+            while True:
+                try:
+                    chunk = await r.content.readexactly(UPLOAD_CHUNK)
+                except asyncio.IncompleteReadError as e:
+                    chunk = e.partial
+                if not chunk:
+                    return
+                yield total, chunk
+                if len(chunk) < UPLOAD_CHUNK:
+                    return
+    else:
+        total = os.path.getsize(src)
+        with open(src, "rb") as f:
+            while chunk := f.read(UPLOAD_CHUNK):
+                yield total, chunk
+
+
+async def iso_upload(client, origin, src, sha):
+    """Upload an image through the web UI's chunked endpoint; returns its name on the device."""
+    import secrets
+    from aiohttp import ClientTimeout
+    chunk_timeout = ClientTimeout(total=300)
+    name = iso_name(src)
+    if not name.lower().endswith((".iso", ".img")) or name.startswith("."):
+        raise SystemExit(f"{name}: the device takes only .iso or .img names")
+    upload_id = secrets.token_hex(16)
+    sent, index, started, last_pct = 0, 0, time.time(), -1
+    async for total, chunk in upload_chunks(src):
+        count = (total + UPLOAD_CHUNK - 1) // UPLOAD_CHUNK
+        params = {"uploadId": upload_id, "filename": name, "chunkSize": str(UPLOAD_CHUNK),
+                  "chunkIndex": str(index), "totalChunks": str(count), "sha256": sha}
+        for attempt in range(6):
+            try:
+                async with client._session.request(
+                        "POST", "/storage/image/upload", params=params, data=chunk, timeout=chunk_timeout,
+                        headers={"Origin": origin, "Referer": origin + "/",
+                                 "Content-Type": "application/octet-stream"}) as rsp:
+                    body = await rsp.json(content_type=None)
+                    status = rsp.status
+            except Exception as e:  # network hiccup: send the same chunk again
+                body, status = {"code": None, "msg": repr(e)}, None
+            code = body.get("code") if isinstance(body, dict) else None
+            if code == 0:
+                break
+            msg = body.get("msg") if isinstance(body, dict) else body
+            if attempt == 5 or code not in (None, -7):
+                raise SystemExit(f"upload chunk {index + 1}/{count}: HTTP {status}, code {code}, msg {msg!r}")
+            await asyncio.sleep(2 * (attempt + 1))
+        sent += len(chunk)
+        index += 1
+        pct = sent * 100 // total
+        if pct != last_pct:
+            rate = sent / max(time.time() - started, 1e-6) / 1e6
+            print(f"uploaded {pct}% ({sent >> 20}/{total >> 20} MiB, {rate:.0f} MB/s)", flush=True)
+            last_pct = pct
+    if index == 0:
+        raise SystemExit(f"{src}: empty")
+    return name
+
+
 async def iso(client, host, opts):
     """NanoKVM-Go virtual media: device downloads URL (sha256 checked by the device), mounts it as CD.
 
@@ -193,12 +268,29 @@ async def iso(client, host, opts):
         await ui_post(client, origin, "/storage/image/mount", {"file": opts[0], "cdrom": True, "readOnly": True})
         print(f"mounted {opts[0]} as CD-ROM")
         return
+    if opts[:1] == ["upload"]:
+        if len(opts) != 3:
+            raise SystemExit("usage: iso upload FILE|URL SHA256")
+        name = iso_name(opts[1])
+        files = (await ui_post(client, origin, "/storage/image", method="GET")).get("files") or []
+        have = [f for f in files if iso_matches(f, name)]
+        if have:
+            print(f"{have[0]} is already on the device")
+        else:
+            await iso_upload(client, origin, opts[1], opts[2])
+            files = (await ui_post(client, origin, "/storage/image", method="GET")).get("files") or []
+            have = [f for f in files if iso_matches(f, name)]
+            if not have:
+                raise SystemExit("upload finished but the image is not on the device (checksum?)")
+        await ui_post(client, origin, "/storage/image/mount", {"file": have[0], "cdrom": True, "readOnly": True})
+        print(f"mounted {have[0]} as CD-ROM")
+        return
     if opts[:1] == ["eject"]:
         await ui_post(client, origin, "/storage/image/mount", {"file": ""})
         print("ejected")
         return
     if len(opts) != 2:
-        raise SystemExit("usage: iso URL SHA256 | iso /data/X.iso | iso ensure /data/X.iso | iso list|status|eject")
+        raise SystemExit("usage: iso URL SHA256 | iso upload FILE|URL SHA256 | iso /data/X.iso | iso ensure /data/X.iso | iso list|status|eject")
     url, sha = opts
     name = iso_name(url)
     files = (await ui_post(client, origin, "/storage/image", method="GET")).get("files") or []
